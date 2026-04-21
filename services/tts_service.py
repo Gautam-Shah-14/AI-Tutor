@@ -59,6 +59,8 @@ class TTSService:
         self.audio_output_path = self._resolve_path(configured_path)
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.ffmpeg_binary = shutil.which(os.getenv("FFMPEG_BINARY", "ffmpeg"))
+        self.kokoro_repo_id = os.getenv("KOKORO_REPO_ID", "hexgrad/Kokoro-82M")
+        self.kokoro_pipelines: dict[str, Any] = {}
         os.makedirs(self.audio_output_path, exist_ok=True)
 
     def init(self) -> None:
@@ -117,11 +119,7 @@ class TTSService:
 
             lang_code = KOKORO_LANG_CODE_MAP[language]
             voice = KOKORO_VOICE_MAP[language]
-
-            try:
-                pipeline = KPipeline(lang_code=lang_code, device=self.device)
-            except TypeError:
-                pipeline = KPipeline(lang_code=lang_code)
+            pipeline = self._get_kokoro_pipeline(KPipeline, lang_code)
 
             audio_segments: list[np.ndarray] = []
             generator = pipeline(text, voice=voice, speed=0.95)
@@ -142,18 +140,50 @@ class TTSService:
             print(f"TTSService: Kokoro synthesis failed: {exc}")
             return False
 
+    def _get_kokoro_pipeline(self, pipeline_class: Any, lang_code: str) -> Any:
+        pipeline = self.kokoro_pipelines.get(lang_code)
+        if pipeline is not None:
+            return pipeline
+
+        try:
+            pipeline = pipeline_class(
+                lang_code=lang_code,
+                repo_id=self.kokoro_repo_id,
+                device=self.device,
+            )
+        except TypeError:
+            pipeline = pipeline_class(
+                lang_code=lang_code,
+                repo_id=self.kokoro_repo_id,
+            )
+
+        self.kokoro_pipelines[lang_code] = pipeline
+        return pipeline
+
     def _extract_audio_chunk(self, chunk: Any) -> np.ndarray | None:
         if chunk is None:
             return None
 
+        direct_audio = getattr(chunk, "audio", None)
+        if direct_audio is not None and direct_audio is not chunk:
+            nested_audio = self._extract_audio_chunk(direct_audio)
+            if nested_audio is not None:
+                return nested_audio
+
         if isinstance(chunk, np.ndarray):
             return np.asarray(chunk, dtype=np.float32)
+
+        if torch.is_tensor(chunk):
+            tensor = chunk.detach().cpu().float()
+            return tensor.numpy()
 
         if isinstance(chunk, dict):
             for key in ("audio", "waveform", "samples"):
                 value = chunk.get(key)
                 if value is not None:
-                    return np.asarray(value, dtype=np.float32)
+                    nested_audio = self._extract_audio_chunk(value)
+                    if nested_audio is not None:
+                        return nested_audio
             return None
 
         if isinstance(chunk, (list, tuple)):
